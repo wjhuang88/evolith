@@ -1555,7 +1555,10 @@ async fn graphql_login_uses_shared_auth_service_and_issues_browser_cookies() {
     let response = test::call_service(&app, request).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     assert_eq!(
-        response.headers()[actix_web::http::header::CACHE_CONTROL],
+        response
+            .headers()
+            .get(actix_web::http::header::CACHE_CONTROL)
+            .expect("Cache-Control header"),
         "no-store"
     );
 
@@ -1665,7 +1668,10 @@ async fn graphql_login_rejects_invalid_credentials_and_does_not_issue_cookies() 
     let response = test::call_service(&app, wrong_password).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     assert_eq!(
-        response.headers()[actix_web::http::header::CACHE_CONTROL],
+        response
+            .headers()
+            .get(actix_web::http::header::CACHE_CONTROL)
+            .expect("Cache-Control header"),
         "no-store"
     );
     assert!(response
