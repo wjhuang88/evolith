@@ -1836,7 +1836,7 @@ async fn graphql_rejects_and_clears_stale_browser_cookie_before_fresh_login() {
         // No CSRF header is needed to remove cookies that cannot authenticate.
         let request = test::TestRequest::post()
             .uri("/graphql")
-            .cookie(Cookie::new("evolith_token", stale_token))
+            .cookie(Cookie::new("evolith_token", stale_token.to_owned()))
             .set_json(&login)
             .to_request();
         let error = test::try_call_service(&app, request)
