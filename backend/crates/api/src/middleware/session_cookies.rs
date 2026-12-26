@@ -34,3 +34,27 @@ pub fn issue_login_cookies(
 
     [jwt_cookie, csrf_cookie]
 }
+
+/// Clear only the browser session cookies, preserving their original path and security attributes.
+///
+/// This is used for rejected, cookie-only GraphQL requests. Clearing cookies does not
+/// authenticate a request, revoke a JWT, or allow the rejected operation to execute.
+pub fn clear_session_cookies(is_production: bool) -> [Cookie<'static>; 2] {
+    let jwt_cookie = Cookie::build(JWT_COOKIE_NAME, "")
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(is_production)
+        .max_age(Duration::ZERO)
+        .finish();
+
+    let csrf_cookie = Cookie::build(CSRF_COOKIE_NAME, "")
+        .path("/")
+        .http_only(false)
+        .same_site(SameSite::Lax)
+        .secure(is_production)
+        .max_age(Duration::ZERO)
+        .finish();
+
+    [jwt_cookie, csrf_cookie]
+}
