@@ -1741,6 +1741,22 @@ async fn graphql_login_preserves_cookie_csrf_and_invalid_bearer_fail_closed() {
         .headers()
         .contains_key(header::SET_COOKIE));
 
+    let with_csrf = test::TestRequest::post()
+        .uri("/graphql")
+        .cookie(Cookie::new("evolith_token", valid_token.clone()))
+        .cookie(Cookie::new("csrf_token", "csrf-value"))
+        .insert_header(("X-CSRF-Token", "csrf-value"))
+        .set_json(serde_json::json!({
+            "query": "{ currentSession { userId tenantId } }"
+        }))
+        .to_request();
+    let response = test::call_service(&app, with_csrf).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert!(body["data"]["currentSession"]["userId"].is_string());
+
     // Neither a failed Bearer nor a failed API Key may clear browser cookies.
     for (name, value) in [
         ("Authorization", "Bearer invalid-token"),
@@ -1827,10 +1843,7 @@ async fn graphql_rejects_and_clears_stale_browser_cookie_before_fresh_login() {
             .await
             .expect_err("stale credential must never become anonymous");
         let response = error.as_response_error().error_response();
-        assert_eq!(
-            response.status(),
-            actix_web::http::StatusCode::UNAUTHORIZED
-        );
+        assert_eq!(response.status(), actix_web::http::StatusCode::UNAUTHORIZED);
         assert_eq!(
             response
                 .headers()
@@ -1855,8 +1868,7 @@ async fn graphql_rejects_and_clears_stale_browser_cookie_before_fresh_login() {
             assert_eq!(cookie.contains("HttpOnly"), name == "evolith_token=");
         }
         let bytes = to_bytes(response.into_body()).await.expect("error body");
-        let body: serde_json::Value =
-            serde_json::from_slice(&bytes).expect("JSON error");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON error");
         assert_eq!(body["error"]["code"], "SESSION_COOKIE_CLEARED");
         assert!(body.get("data").is_none());
     }
