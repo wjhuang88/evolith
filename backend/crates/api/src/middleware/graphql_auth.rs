@@ -8,15 +8,52 @@
 use actix_web::{
     dev::{ServiceRequest, ServiceResponse},
     error::ErrorInternalServerError,
+    http::{header, Method, StatusCode},
     middleware::Next,
-    web, Error, HttpMessage,
+    web, Error, HttpMessage, HttpResponse, ResponseError,
 };
 use domain::user::TenantRole;
 
-use crate::middleware::rbac::{extract_token, resolve_api_key, CurrentUser, RbacError};
+use crate::dto::common::ApiResponse;
+use crate::middleware::rbac::{
+    extract_token, resolve_api_key, CurrentUser, RbacError, JWT_COOKIE_NAME,
+};
+use crate::middleware::session_cookies::clear_session_cookies;
 use crate::state::AppState;
 
 const GRAPHQL_PATH: &str = "/graphql";
+
+/// A rejected cookie-only request can recover on a *new* request after cookie removal.
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid browser session; session cookies cleared")]
+struct StaleBrowserSession {
+    is_production: bool,
+}
+
+impl ResponseError for StaleBrowserSession {
+    fn status_code(&self) -> StatusCode {
+        StatusCode::UNAUTHORIZED
+    }
+
+    fn error_response(&self) -> HttpResponse {
+        let [jwt_cookie, csrf_cookie] = clear_session_cookies(self.is_production);
+        HttpResponse::Unauthorized()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .cookie(jwt_cookie)
+            .cookie(csrf_cookie)
+            .json(ApiResponse::<()>::error(
+                "SESSION_COOKIE_CLEARED",
+                &self.to_string(),
+            ))
+    }
+}
+
+fn cookie_only_graphql_post(req: &ServiceRequest) -> bool {
+    req.method() == Method::POST
+        && req.cookie(JWT_COOKIE_NAME).is_some()
+        && !req.headers().contains_key(header::AUTHORIZATION)
+        && !req.headers().contains_key("X-API-Key")
+}
 
 fn tenant_role(role: &str) -> TenantRole {
     match role {
@@ -47,10 +84,20 @@ pub async fn graphql_optional_auth_middleware<B>(
         .ok_or_else(|| ErrorInternalServerError("Application state unavailable"))?;
 
     if kind == "token" {
-        let token_data = state
-            .jwt
-            .validate_token(&token)
-            .map_err(|_| actix_web::Error::from(RbacError::Unauthorized))?;
+        let cookie_only = cookie_only_graphql_post(&req);
+        let token_data = match state.jwt.validate_token(&token) {
+            Ok(data) if !cookie_only || !state.jwt.is_expired(&data) => data,
+            _ if cookie_only => {
+                // Production order is optional auth -> rate limit -> CSRF -> resolver.
+                // An invalid cookie never authenticates; reject and remove it before CSRF.
+                // A valid cookie must still pass the existing CSRF middleware.
+                return Err(StaleBrowserSession {
+                    is_production: state.config.is_production(),
+                }
+                .into());
+            }
+            _ => return Err(RbacError::Unauthorized.into()),
+        };
 
         req.extensions_mut().insert(CurrentUser {
             user_id: token_data.user_id,

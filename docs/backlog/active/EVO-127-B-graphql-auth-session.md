@@ -3,7 +3,7 @@
 - **父 Epic**：[EVO-127](EVO-127-graphql-application-api-migration.md)
 - **类型**：Product/API Security Story
 - **优先级**：P0
-- **状态**：In Progress / Iteration 071（first read-only session slice; Story 尚未 Done）
+- **状态**：In Progress / Iteration 071（stale session recovery slice; Story 尚未 Done）
 - **GitHub Issue**：[#28](https://github.com/wjhuang88/evolith/issues/28)
 - **依赖或阻塞**：EVO-127-A 已由 PR #37、merge `3b864039` 完成；当前无硬依赖阻塞
 - **影响范围**：backend / frontend / security / docs
@@ -38,6 +38,14 @@
 - HTTP 层复用 JWT/CSRF cookie builder；mutation resolver 仅暂存 cookie 写入意图，整个 GraphQL 响应无错误时才写入。每个 HTTP GraphQL 请求仅允许一次 login 尝试（防 mutation aliases 放大 Argon2 计算，错误码 `LOGIN_ALREADY_ATTEMPTED`）。登录尝试返回 `Cache-Control: no-store`；多别名部分成功后再失败时清除整个 partial data 中已签发的 JWT，并禁止 Set-Cookie。返回 JWT 仅为旧 frontend token 兼容，`expiresAt` 以 epoch seconds 字符串表达，不可缓存/记录。
 - 集成测试锁定真实 REST 注册 → GraphQL login → Bearer viewer；HTTP Set-Cookie 两项属性、无效 credentials、参数校验错误、已有 session 无 CSRF、stale cookie / invalid Bearer fail closed。
 - **阻塞浏览器切换的残余**：无效/过期但仍存在的 browser JWT cookie 会被可选认证中间件提前拒绝，暂不迁移 frontend login；后续另立受限 recovery 方案并以负向 E2E 验证。register/refresh/logout/password/email/invitation mutations 亦未完。
+
+## 第五切片：失效浏览器会话恢复
+
+- PR #40 已合并 `56f613726134abfd9160ea3db439d9c4596cf0b7`（CI #317 / durability #153、main CI #329 success）；PR #41 已合并 `cec796c32749efc23e47b0b4e9b3881fd19ef6c7`（exact-head CI #330 / durability #165 success）。
+- 对仅携带 JWT Cookie 且无显式 Authorization/X-API-Key 的 `POST /graphql`，如果 JWT 无效或已过期，则认证层返回 401 `SESSION_COOKIE_CLEARED` 并清除 JWT/CSRF Cookies；原请求绝不执行 resolver。第二次独立无凭证登录请求才可进入公开 mutation。
+- 不放宽有效 Cookie 的 CSRF 验证，不对显式 Bearer/API Key 失败清除 Cookie，不自动重试任意 mutation。清理响应禁止缓存；JWT Cookie 保留 httpOnly，生产 Secure，原路径和 SameSite。
+- 新增签名过期及畸形 JWT、无 CSRF 有效会话、显式认证失败隔离、正常 CSRF 与清理后独立登录的集成测试及生产 Cookie 属性测试。待 exact-head CI/durability。
+- 剩余：前端消化 401 恢复信号并清除本地旧凭证、防止重试循环；register/refresh/logout/password/email/invitation mutations、typed frontend 与浏览器 E2E。EVO-127-B 保持 In Progress。
 
 ## BDD / Security acceptance
 

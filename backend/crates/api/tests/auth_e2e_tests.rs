@@ -1700,13 +1700,22 @@ async fn graphql_login_rejects_invalid_credentials_and_does_not_issue_cookies() 
 
 #[actix_rt::test]
 async fn graphql_login_preserves_cookie_csrf_and_invalid_bearer_fail_closed() {
+    use actix_web::{cookie::Cookie, http::header};
+
     let pool = setup_test_db().await;
+    let state = build_app_state(pool);
+    let valid_token = state
+        .jwt
+        .generate_token(Uuid::new_v4(), "user", Uuid::new_v4(), "member")
+        .expect("valid JWT")
+        .0;
     let app = test::init_service(
         App::new()
-            .app_data(web::Data::new(build_app_state(pool)))
+            .app_data(web::Data::new(state))
+            // Match the production order: optional auth runs before CSRF.
+            .wrap(api::middleware::CsrfMiddleware::new())
             .wrap(from_fn(api::middleware::graphql_optional_auth_middleware))
             .wrap(from_fn(api::middleware::rbac::rbac_middleware))
-            .wrap(api::middleware::CsrfMiddleware::new())
             .configure(routes::configure_routes),
     )
     .await;
@@ -1716,50 +1725,163 @@ async fn graphql_login_preserves_cookie_csrf_and_invalid_bearer_fail_closed() {
     });
     let without_csrf = test::TestRequest::post()
         .uri("/graphql")
-        .cookie(actix_web::cookie::Cookie::new(
-            "evolith_token",
-            "stale-token",
-        ))
+        .cookie(Cookie::new("evolith_token", valid_token.clone()))
         .set_json(&operation)
         .to_request();
     let error = test::try_call_service(&app, without_csrf)
         .await
-        .expect_err("cookie session without double-submit CSRF must be rejected");
+        .expect_err("valid cookie session without CSRF must be rejected");
     assert_eq!(
         error.as_response_error().status_code(),
         actix_web::http::StatusCode::FORBIDDEN
     );
+    assert!(!error
+        .as_response_error()
+        .error_response()
+        .headers()
+        .contains_key(header::SET_COOKIE));
 
-    // When CSRF is supplied, stale credentials are still rejected by optional-auth:
-    // do not silently let an expired browser session become anonymous.
-    let stale = test::TestRequest::post()
+    let with_csrf = test::TestRequest::post()
         .uri("/graphql")
-        .cookie(actix_web::cookie::Cookie::new(
-            "evolith_token",
-            "stale-token",
-        ))
-        .cookie(actix_web::cookie::Cookie::new("csrf_token", "csrf-value"))
+        .cookie(Cookie::new("evolith_token", valid_token.clone()))
+        .cookie(Cookie::new("csrf_token", "csrf-value"))
         .insert_header(("X-CSRF-Token", "csrf-value"))
-        .set_json(&operation)
+        .set_json(serde_json::json!({
+            "query": "{ currentSession { userId tenantId } }"
+        }))
         .to_request();
-    let error = test::try_call_service(&app, stale)
-        .await
-        .expect_err("stale cookie must not bypass credential validation");
-    assert_eq!(
-        error.as_response_error().status_code(),
-        actix_web::http::StatusCode::UNAUTHORIZED
-    );
+    let response = test::call_service(&app, with_csrf).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert!(body["data"]["currentSession"]["userId"].is_string());
 
-    let invalid_bearer = test::TestRequest::post()
-        .uri("/graphql")
-        .insert_header(("Authorization", "Bearer invalid-token"))
-        .set_json(&operation)
+    // Neither a failed Bearer nor a failed API Key may clear browser cookies.
+    for (name, value) in [
+        ("Authorization", "Bearer invalid-token"),
+        ("X-API-Key", "invalid-key"),
+    ] {
+        let request = test::TestRequest::post()
+            .uri("/graphql")
+            .insert_header((name, value))
+            .cookie(Cookie::new("evolith_token", valid_token.clone()))
+            .set_json(&operation)
+            .to_request();
+        let error = test::try_call_service(&app, request)
+            .await
+            .expect_err("explicit invalid credentials must be rejected");
+        assert_eq!(
+            error.as_response_error().status_code(),
+            actix_web::http::StatusCode::UNAUTHORIZED
+        );
+        assert!(!error
+            .as_response_error()
+            .error_response()
+            .headers()
+            .contains_key(header::SET_COOKIE));
+    }
+}
+
+#[actix_rt::test]
+async fn graphql_rejects_and_clears_stale_browser_cookie_before_fresh_login() {
+    use actix_web::{body::to_bytes, cookie::Cookie, http::header};
+    use jsonwebtoken::{encode, EncodingKey, Header};
+    use service_auth::Claims;
+
+    let pool = setup_test_db().await;
+    let state = build_app_state(pool);
+    let now = Utc::now().timestamp();
+    // Even a correctly signed cookie within JWT validation leeway is expired.
+    let expired = encode(
+        &Header::default(),
+        &Claims {
+            sub: Uuid::new_v4().to_string(),
+            tenant_id: Uuid::new_v4().to_string(),
+            role: "user".to_string(),
+            tenant_role: "member".to_string(),
+            iat: now - 3600,
+            exp: now - 1,
+        },
+        &EncodingKey::from_secret(state.config.jwt.secret.as_bytes()),
+    )
+    .expect("sign expired JWT");
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(state))
+            .wrap(api::middleware::CsrfMiddleware::new())
+            .wrap(from_fn(api::middleware::graphql_optional_auth_middleware))
+            .wrap(from_fn(api::middleware::rbac::rbac_middleware))
+            .configure(routes::configure_routes),
+    )
+    .await;
+
+    let register = test::TestRequest::post()
+        .uri("/api/v1/auth/register")
+        .set_json(serde_json::json!({
+            "email": "graphql-recovery@example.com",
+            "username": "graphql-recovery",
+            "password": "TestPassword123!"
+        }))
         .to_request();
-    let error = test::try_call_service(&app, invalid_bearer)
-        .await
-        .expect_err("invalid supplied Bearer must be rejected");
-    assert_eq!(
-        error.as_response_error().status_code(),
-        actix_web::http::StatusCode::UNAUTHORIZED
-    );
+    let response = test::call_service(&app, register).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::CREATED);
+
+    let login = serde_json::json!({
+        "query": "mutation Login($email: String!, $password: String!) { login(email: $email, password: $password) { token } }",
+        "variables": { "email": "graphql-recovery@example.com", "password": "TestPassword123!" }
+    });
+    for stale_token in ["invalid-cookie", expired.as_str()] {
+        // The first request is always rejected, including public login with valid credentials.
+        // No CSRF header is needed to remove cookies that cannot authenticate.
+        let request = test::TestRequest::post()
+            .uri("/graphql")
+            .cookie(Cookie::new("evolith_token", stale_token.to_owned()))
+            .set_json(&login)
+            .to_request();
+        let error = test::try_call_service(&app, request)
+            .await
+            .expect_err("stale credential must never become anonymous");
+        let response = error.as_response_error().error_response();
+        assert_eq!(response.status(), actix_web::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .expect("Cache-Control"),
+            "no-store"
+        );
+        let cookies = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .map(|value| value.to_str().expect("cookie header"))
+            .collect::<Vec<_>>();
+        assert_eq!(cookies.len(), 2);
+        for name in ["evolith_token=", "csrf_token="] {
+            let cookie = cookies
+                .iter()
+                .find(|cookie| cookie.starts_with(name))
+                .expect("removal cookie");
+            assert!(cookie.contains("Max-Age=0"));
+            assert!(cookie.contains("Path=/"));
+            assert!(cookie.contains("SameSite=Lax"));
+            assert_eq!(cookie.contains("HttpOnly"), name == "evolith_token=");
+        }
+        let bytes = to_bytes(response.into_body()).await.expect("error body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON error");
+        assert_eq!(body["error"]["code"], "SESSION_COOKIE_CLEARED");
+        assert!(body.get("data").is_none());
+    }
+
+    // An independent cookie-free request can now authenticate normally.
+    let request = test::TestRequest::post()
+        .uri("/graphql")
+        .set_json(&login)
+        .to_request();
+    let response = test::call_service(&app, request).await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    assert_eq!(response.headers().get_all(header::SET_COOKIE).count(), 2);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(body.get("errors").is_none(), "{body}");
+    assert!(body["data"]["login"]["token"].is_string());
 }
