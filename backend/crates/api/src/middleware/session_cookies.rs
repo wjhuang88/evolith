@@ -58,3 +58,24 @@ pub fn clear_session_cookies(is_production: bool) -> [Cookie<'static>; 2] {
 
     [jwt_cookie, csrf_cookie]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_removal_preserves_security_attributes_in_production() {
+        let [jwt, csrf] = clear_session_cookies(true);
+        assert_eq!(jwt.name(), JWT_COOKIE_NAME);
+        assert_eq!(csrf.name(), CSRF_COOKIE_NAME);
+        assert_eq!(jwt.http_only(), Some(true));
+        assert_eq!(csrf.http_only(), Some(false));
+        for cookie in [jwt, csrf] {
+            assert_eq!(cookie.value(), "");
+            assert_eq!(cookie.path(), Some("/"));
+            assert_eq!(cookie.same_site(), Some(SameSite::Lax));
+            assert_eq!(cookie.secure(), Some(true));
+            assert_eq!(cookie.max_age(), Some(Duration::ZERO));
+        }
+    }
+}
