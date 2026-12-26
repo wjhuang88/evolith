@@ -114,6 +114,10 @@ python3 scripts/tests/check-markdown-links.py
 
 | 2026-11-14 | GraphQL login slice | 在 shared `LoginService` 上实现 GraphQL `login`；HTTP transport 共享 JWT/CSRF cookie builder，resolver 只暂存 cookie 意图，成功时附加 Set-Cookie；每 HTTP request 限制一次登录尝试，避免 alias 放大 Argon2；登录请求设置 `Cache-Control: no-store`，部分失败则清除已生成 JWT 的 partial data 并禁止 Set-Cookie。正反向 HTTP tests 覆盖 JWT/CSRF、正常 login→viewer、invalid creds、stale cookie fail closed；此分支依赖第三切片 PR #40，待 exact-head CI/durability 门禁。Frontend 切换 blocked 于 stale-cookie 恢复和其他 auth mutations。 |
 
+| 2026-12-18 | merge | PR #40 exact head `b994a853` CI #317 / durability #153 success，merge `56f613726134abfd9160ea3db439d9c4596cf0b7`；main CI #329 success。 |
+| 2026-12-26 | merge | PR #41 exact head `c2fb0d71` CI #330 / durability #165 success，merge `cec796c32749efc23e47b0b4e9b3881fd19ef6c7`。主分支 post-merge CI 待验。 |
+| 2026-12-26 | stale session recovery | 选择两请求恢复：cookie-only POST /graphql 无效或过期 JWT → 401 SESSION_COOKIE_CLEARED + 两 Cookie Max-Age=0 + no-store；原请求不执行 resolver，有效 Cookie 保持 CSRF，显式 credentials 保持原验证语义。单独新请求才能登录。集成测试与生产 Cookie 属性测试已编写，待 exact-head CI/durability；前端处理及完整 E2E 未完成。 |
+
 ## 9. 变更请求
 
 | 日期 | 类型 | 决策 | 影响 | 半成品处理 |
